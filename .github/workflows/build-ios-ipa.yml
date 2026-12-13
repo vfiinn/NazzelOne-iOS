@@ -1,0 +1,38 @@
+name: Build NazzelOne iOS IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode & iOS SDK
+        run: |
+          xcodebuild -version
+          xcrun -sdk iphoneos -show-sdk-path
+          swift --version
+
+      - name: Install xtool
+        run: |
+          brew install xtool-org/tap/xtool
+          xtool --version
+
+      - name: Build unsigned NazzelOne.ipa
+        run: |
+          xtool dev build --configuration release --ipa
+          ls -lh xtool/*.ipa
+
+      - name: Upload NazzelOne.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NazzelOne-iOS-IPA
+          path: xtool/*.ipa
+          if-no-files-found: error
+          retention-days: 14

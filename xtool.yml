@@ -1,0 +1,5 @@
+version: 1
+bundleID: com.vfiin.nazzelone
+product: NazzelOne
+infoPath: Support/Info.plist
+iconPath: Support/AppIcon.png
