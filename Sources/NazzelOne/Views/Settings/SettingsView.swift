@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var manager: DownloadManager
     @State private var freeSpace: String = PersistenceStore.shared.availableDiskSpaceString()
+    @State private var webLoginTarget: WebLoginSite?
 
     var body: some View {
         let t = manager.l10n
@@ -106,6 +107,29 @@ struct SettingsView: View {
                     }
                 }
 
+                // Site Sessions (On-Device WebKit Login for Instagram/Facebook/TikTok)
+                settingsGroup(title: t.isArabic ? "جلسات المواقع (للمحتوى المقيّد)" : "Site Sessions (Login)") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(t.isArabic
+                             ? "إذا طلب إنستغرام أو فيسبوك تسجيل الدخول، سجّل دخولك مرة واحدة داخل متصفح الجهاز (تُحفظ الجلسة محلياً فقط)."
+                             : "If Instagram or Facebook requires login, sign in once inside on-device WebKit (stored locally only).")
+                            .font(.caption)
+                            .foregroundColor(AppTheme.textSecondary)
+
+                        HStack(spacing: 8) {
+                            siteLoginChip(title: "Instagram", icon: "camera.fill") {
+                                webLoginTarget = WebLoginSite(title: "Instagram", url: URL(string: "https://www.instagram.com/accounts/login/")!)
+                            }
+                            siteLoginChip(title: "Facebook", icon: "play.tv.fill") {
+                                webLoginTarget = WebLoginSite(title: "Facebook", url: URL(string: "https://m.facebook.com/login/")!)
+                            }
+                            siteLoginChip(title: "TikTok", icon: "music.note") {
+                                webLoginTarget = WebLoginSite(title: "TikTok", url: URL(string: "https://www.tiktok.com/login")!)
+                            }
+                        }
+                    }
+                }
+
                 // Storage
                 settingsGroup(title: t.settingsGroupStorage) {
                     VStack(spacing: 14) {
@@ -189,6 +213,26 @@ struct SettingsView: View {
         .onAppear {
             freeSpace = PersistenceStore.shared.availableDiskSpaceString()
         }
+        .sheet(item: $webLoginTarget) { site in
+            WebLoginSheetView(title: site.title, startURL: site.url)
+        }
+    }
+
+    private func siteLoginChip(title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.caption)
+                Text(title)
+                    .font(.caption.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 9)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(AppTheme.cardElevated))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(AppTheme.borderSubtle, lineWidth: 1))
+            .foregroundColor(AppTheme.textPrimary)
+        }
+        .buttonStyle(.plain)
     }
 
     private func settingsGroup<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -202,4 +246,10 @@ struct SettingsView: View {
             }
         }
     }
+}
+
+private struct WebLoginSite: Identifiable {
+    let id = UUID()
+    let title: String
+    let url: URL
 }

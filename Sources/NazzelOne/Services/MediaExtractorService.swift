@@ -50,15 +50,23 @@ final class MediaExtractorService {
         case .youtube:
             return try await extractYouTube(url: url)
         case .tiktok:
-            return try await extractTikTok(url: url)
+            if let media = try? await extractTikTok(url: url) { return media }
+            if let sniffed = await WebKitMediaSniffer.shared.sniff(url: url, platform: .tiktok) { return sniffed }
+            throw ExtractorError.unsupportedOrPrivate
         case .instagram:
-            return try await extractInstagram(url: url)
+            if let media = try? await extractInstagram(url: url) { return media }
+            if let sniffed = await WebKitMediaSniffer.shared.sniff(url: url, platform: .instagram) { return sniffed }
+            throw ExtractorError.unsupportedOrPrivate
         case .facebook:
-            return try await extractFacebook(url: url)
+            if let media = try? await extractFacebook(url: url) { return media }
+            if let sniffed = await WebKitMediaSniffer.shared.sniff(url: url, platform: .facebook) { return sniffed }
+            throw ExtractorError.unsupportedOrPrivate
         case .direct:
             return try await extractDirectMedia(url: url)
         case .other:
-            return try await extractDirectOrGenericWeb(url: url)
+            if let media = try? await extractDirectOrGenericWeb(url: url) { return media }
+            if let sniffed = await WebKitMediaSniffer.shared.sniff(url: url, platform: .other) { return sniffed }
+            throw ExtractorError.unsupportedOrPrivate
         }
     }
 
