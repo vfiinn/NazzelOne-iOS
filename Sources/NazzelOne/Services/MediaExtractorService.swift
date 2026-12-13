@@ -53,6 +53,8 @@ final class MediaExtractorService {
             return try await extractTikTok(url: url)
         case .instagram:
             return try await extractInstagram(url: url)
+        case .facebook:
+            return try await extractFacebook(url: url)
         case .direct:
             return try await extractDirectMedia(url: url)
         case .other:
@@ -282,93 +284,392 @@ final class MediaExtractorService {
         throw ExtractorError.unsupportedOrPrivate
     }
 
-    // MARK: - Instagram (On-Device Public Page Scraping)
+    // MARK: - Instagram (GraphQL + Embed + HTML Fallback)
 
     private func extractInstagram(url: URL) async throws -> AnalyzedMedia {
-        var req = URLRequest(url: url)
-        req.setValue(Self.mobileUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
-        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-
-        let (data, response) = try await session.data(for: req)
-        let finalURL = response.url ?? url
-        let html = String(data: data, encoding: .utf8) ?? ""
-
-        let title = extractMetaContent(from: html, property: "og:title")
-            ?? extractMetaContent(from: html, property: "twitter:title")
-            ?? "Instagram Video"
-        let thumbStr = extractMetaContent(from: html, property: "og:image")
-        let thumbURL = thumbStr.flatMap { URL(string: decodeHTMLEntities($0)) }
-
-        var videoCandidates: [URL] = []
-        if let ogVideo = extractMetaContent(from: html, property: "og:video")
-            ?? extractMetaContent(from: html, property: "og:video:secure_url"),
-           let u = URL(string: decodeHTMLEntities(ogVideo)) {
-            videoCandidates.append(u)
-        }
-
-        // Also scan inline JSON `"video_url":"https:\/\/..."`
-        let pattern = #""video_url"\s*:\s*"(https?:\\?/\\?/[^"]+)""#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
-            let ns = html as NSString
-            let matches = regex.matches(in: html, range: NSRange(location: 0, length: ns.length))
-            for m in matches {
-                if m.numberOfRanges > 1 {
-                    let raw = ns.substring(with: m.range(at: 1))
-                        .replacingOccurrences(of: "\\/", with: "/")
-                        .replacingOccurrences(of: "\\u0026", with: "&")
-                    if let u = URL(string: raw), !videoCandidates.contains(u) {
-                        videoCandidates.append(u)
-                    }
-                }
+        // Resolve short links if any (e.g. instagr.am / share links)
+        var resolvedURL = url
+        if url.absoluteString.lowercased().contains("/share/") || (url.host ?? "").lowercased().contains("instagr.am") {
+            var headReq = URLRequest(url: url)
+            headReq.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            if let (_, resp) = try? await session.data(for: headReq), let final = resp.url {
+                resolvedURL = final
             }
         }
 
-        guard !videoCandidates.isEmpty else {
-            throw ExtractorError.unsupportedOrPrivate
+        let shortcode = parseInstagramShortcode(from: resolvedURL)
+        let headers = ["User-Agent": Self.desktopUserAgent, "Referer": "https://www.instagram.com/"]
+
+        // 1. Try Instagram GraphQL (PolarisLoggedOutDesktopWWWPostRootContentQuery & xdt_shortcode_media)
+        if let sc = shortcode {
+            if let gqlMedia = try? await fetchInstagramGraphQL(shortcode: sc, sourceURL: resolvedURL.absoluteString, headers: headers) {
+                return gqlMedia
+            }
+            if let embedMedia = try? await fetchInstagramEmbed(shortcode: sc, sourceURL: resolvedURL.absoluteString, headers: headers) {
+                return embedMedia
+            }
         }
 
-        let headers = ["User-Agent": Self.mobileUserAgent, "Referer": "https://www.instagram.com/"]
-        var formats: [MediaFormatOption] = videoCandidates.enumerated().map { idx, streamURL in
-            MediaFormatOption(
-                id: "ig_video_\(idx)",
-                label: idx == 0 ? "MP4 • Best Quality" : "MP4 • Stream \(idx + 1)",
-                resolutionHeight: idx == 0 ? 1080 : 720,
+        // 2. Fallback: raw HTML scraping
+        var req = URLRequest(url: resolvedURL)
+        req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
+
+        let (data, response) = try await session.data(for: req)
+        let finalURL = response.url ?? resolvedURL
+        let html = String(data: data, encoding: .utf8) ?? ""
+
+        if let media = parseMetaVideoHTML(
+            html: html,
+            finalURL: finalURL,
+            platform: .instagram,
+            defaultTitle: "Instagram Video",
+            defaultAuthor: "Instagram",
+            headers: headers
+        ) {
+            return media
+        }
+
+        throw ExtractorError.unsupportedOrPrivate
+    }
+
+    private func parseInstagramShortcode(from url: URL) -> String? {
+        let parts = url.pathComponents.filter { $0 != "/" }
+        let prefixes: Set<String> = ["p", "reel", "reels", "tv"]
+        for i in 0..<parts.count {
+            if prefixes.contains(parts[i].lowercased()), i + 1 < parts.count {
+                let candidate = parts[i + 1]
+                if !candidate.isEmpty { return candidate }
+            }
+        }
+        return nil
+    }
+
+    private func instagramShortcodeToMediaID(_ shortcode: String) -> String? {
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+        let clean = shortcode.count > 28 ? String(shortcode.dropLast(28)) : shortcode
+        var digits: [Int] = [0]
+        for ch in clean {
+            guard let val = alphabet.firstIndex(of: ch) else { return nil }
+            var carry = val
+            for i in 0..<digits.count {
+                let prod = digits[i] * 64 + carry
+                digits[i] = prod % 10
+                carry = prod / 10
+            }
+            while carry > 0 {
+                digits.append(carry % 10)
+                carry /= 10
+            }
+        }
+        return digits.reversed().map(String.init).joined()
+    }
+
+    private func fetchInstagramGraphQL(shortcode: String, sourceURL: String, headers: [String: String]) async throws -> AnalyzedMedia? {
+        guard let endpoint = URL(string: "https://www.instagram.com/graphql/query") else { return nil }
+
+        var queries: [(docID: String, variables: String)] = [
+            ("8845758582119845", "{\"shortcode\":\"\(shortcode)\"}")
+        ]
+        if let mediaID = instagramShortcodeToMediaID(shortcode) {
+            queries.insert(("27130156389949648", "{\"media_id\":\"\(mediaID)\"}"), at: 0)
+        }
+
+        for q in queries {
+            var req = URLRequest(url: endpoint)
+            req.httpMethod = "POST"
+            req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("936619743392459", forHTTPHeaderField: "X-IG-App-ID")
+            req.setValue("359341", forHTTPHeaderField: "X-ASBD-ID")
+            req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+            req.setValue("https://www.instagram.com/", forHTTPHeaderField: "Referer")
+
+            var comps = URLComponents()
+            comps.queryItems = [
+                URLQueryItem(name: "variables", value: q.variables),
+                URLQueryItem(name: "doc_id", value: q.docID)
+            ]
+            req.httpBody = comps.percentEncodedQuery?.data(using: .utf8)
+
+            guard let (data, resp) = try? await session.data(for: req),
+                  let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let rawText = String(data: data, encoding: .utf8) else {
+                continue
+            }
+
+            let videoURLs = extractJSONVideoURLs(from: rawText)
+            if !videoURLs.isEmpty {
+                let thumbURL = extractJSONImageURL(from: rawText)
+                var formats = buildVideoFormats(from: videoURLs, prefix: "ig", headers: headers)
+                if let first = videoURLs.first {
+                    formats.append(MediaFormatOption(
+                        id: "ig_audio_extract",
+                        label: "M4A • Extract Audio",
+                        resolutionHeight: 0,
+                        kind: .audio,
+                        fileExtension: "m4a",
+                        estimatedBytes: nil,
+                        streamURL: first,
+                        audioStreamURL: nil,
+                        isHLS: false,
+                        httpHeaders: headers
+                    ))
+                }
+                return AnalyzedMedia(
+                    id: "instagram:\(shortcode)",
+                    sourceURL: sourceURL,
+                    canonicalKey: "instagram:\(shortcode)",
+                    title: "Instagram Reel (\(shortcode))",
+                    author: "Instagram",
+                    durationSeconds: nil,
+                    thumbnailURL: thumbURL,
+                    platform: .instagram,
+                    formats: formats
+                )
+            }
+        }
+        return nil
+    }
+
+    private func fetchInstagramEmbed(shortcode: String, sourceURL: String, headers: [String: String]) async throws -> AnalyzedMedia? {
+        guard let embedURL = URL(string: "https://www.instagram.com/p/\(shortcode)/embed/captioned/") else { return nil }
+        var req = URLRequest(url: embedURL)
+        req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml", forHTTPHeaderField: "Accept")
+        let (data, _) = try await session.data(for: req)
+        let html = String(data: data, encoding: .utf8) ?? ""
+        return parseMetaVideoHTML(
+            html: html,
+            finalURL: URL(string: sourceURL) ?? embedURL,
+            platform: .instagram,
+            defaultTitle: "Instagram Reel (\(shortcode))",
+            defaultAuthor: "Instagram",
+            headers: headers
+        )
+    }
+
+    // MARK: - Facebook (Reels, Watch, Share Links — HD & SD On-Device)
+
+    private func extractFacebook(url: URL) async throws -> AnalyzedMedia {
+        // Normalize m.facebook.com -> www.facebook.com for richer desktop JSON payload
+        var targetURL = url
+        if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let host = comps.host?.lowercased(),
+           host == "m.facebook.com" || host == "mbasic.facebook.com" {
+            comps.host = "www.facebook.com"
+            if let rebuilt = comps.url { targetURL = rebuilt }
+        }
+
+        let desktopChromeUA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        var req = URLRequest(url: targetURL)
+        req.setValue(desktopChromeUA, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        req.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        req.setValue("navigate", forHTTPHeaderField: "Sec-Fetch-Mode")
+        req.setValue("none", forHTTPHeaderField: "Sec-Fetch-Site")
+        req.setValue("document", forHTTPHeaderField: "Sec-Fetch-Dest")
+        req.setValue("?1", forHTTPHeaderField: "Sec-Fetch-User")
+
+        let (data, response) = try await session.data(for: req)
+        let finalURL = response.url ?? targetURL
+        let html = String(data: data, encoding: .utf8) ?? ""
+        let headers = ["User-Agent": desktopChromeUA, "Referer": "https://www.facebook.com/"]
+
+        if let media = parseMetaVideoHTML(
+            html: html,
+            finalURL: finalURL,
+            platform: .facebook,
+            defaultTitle: "Facebook Video",
+            defaultAuthor: "Facebook",
+            headers: headers
+        ) {
+            return media
+        }
+
+        throw ExtractorError.unsupportedOrPrivate
+    }
+
+    private func parseMetaVideoHTML(
+        html: String,
+        finalURL: URL,
+        platform: MediaPlatform,
+        defaultTitle: String,
+        defaultAuthor: String,
+        headers: [String: String]
+    ) -> AnalyzedMedia? {
+        let hdKeys = ["browser_native_hd_url", "playable_url_quality_hd", "hd_src_no_ratelimit", "hd_src"]
+        let sdKeys = ["browser_native_sd_url", "playable_url", "sd_src_no_ratelimit", "sd_src", "video_url"]
+
+        var hdURLs: [URL] = []
+        var sdURLs: [URL] = []
+
+        for key in hdKeys {
+            for u in extractEscapedKeyURLs(from: html, key: key) where !hdURLs.contains(u) {
+                hdURLs.append(u)
+            }
+        }
+        for key in sdKeys {
+            for u in extractEscapedKeyURLs(from: html, key: key) where !hdURLs.contains(u) && !sdURLs.contains(u) {
+                sdURLs.append(u)
+            }
+        }
+
+        // Also check og:video meta tags
+        for prop in ["og:video:secure_url", "og:video:url", "og:video"] {
+            if let val = extractMetaContent(from: html, property: prop),
+               let u = URL(string: decodeHTMLEntities(val)),
+               !hdURLs.contains(u), !sdURLs.contains(u) {
+                sdURLs.append(u)
+            }
+        }
+
+        var formats: [MediaFormatOption] = []
+        if let hd = hdURLs.first {
+            formats.append(MediaFormatOption(
+                id: "\(platform.rawValue)_hd",
+                label: "MP4 • HD (1080p / 720p)",
+                resolutionHeight: 1080,
                 kind: .video,
                 fileExtension: "mp4",
                 estimatedBytes: nil,
-                streamURL: streamURL,
+                streamURL: hd,
                 audioStreamURL: nil,
-                isHLS: streamURL.pathExtension.lowercased() == "m3u8",
+                isHLS: hd.pathExtension.lowercased() == "m3u8",
                 httpHeaders: headers
-            )
+            ))
         }
-        if let first = videoCandidates.first {
+        if let sd = sdURLs.first {
             formats.append(MediaFormatOption(
-                id: "ig_audio_extract",
+                id: "\(platform.rawValue)_sd",
+                label: hdURLs.isEmpty ? "MP4 • Best Quality" : "MP4 • SD (480p)",
+                resolutionHeight: hdURLs.isEmpty ? 720 : 480,
+                kind: .video,
+                fileExtension: "mp4",
+                estimatedBytes: nil,
+                streamURL: sd,
+                audioStreamURL: nil,
+                isHLS: sd.pathExtension.lowercased() == "m3u8",
+                httpHeaders: headers
+            ))
+        }
+
+        guard !formats.isEmpty else { return nil }
+
+        if let firstVideo = formats.first?.streamURL {
+            formats.append(MediaFormatOption(
+                id: "\(platform.rawValue)_audio",
                 label: "M4A • Extract Audio",
                 resolutionHeight: 0,
                 kind: .audio,
                 fileExtension: "m4a",
                 estimatedBytes: nil,
-                streamURL: first,
+                streamURL: firstVideo,
                 audioStreamURL: nil,
                 isHLS: false,
                 httpHeaders: headers
             ))
         }
 
+        let rawTitle = extractMetaContent(from: html, property: "og:title")
+            ?? extractMetaContent(from: html, property: "twitter:title")
+            ?? extractHTMLTitle(from: html)
+            ?? defaultTitle
+        let title = decodeHTMLEntities(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        let thumbStr = extractMetaContent(from: html, property: "og:image")
+        let thumbURL = thumbStr.flatMap { URL(string: decodeHTMLEntities($0)) }
+
+        let keyPath = finalURL.path.isEmpty ? finalURL.absoluteString : finalURL.path
         return AnalyzedMedia(
-            id: "instagram:\(finalURL.path)",
+            id: "\(platform.rawValue):\(keyPath)",
             sourceURL: finalURL.absoluteString,
-            canonicalKey: "instagram:\(finalURL.path)",
-            title: decodeHTMLEntities(title),
-            author: "Instagram",
+            canonicalKey: "\(platform.rawValue):\(keyPath)",
+            title: title.isEmpty ? defaultTitle : title,
+            author: defaultAuthor,
             durationSeconds: nil,
             thumbnailURL: thumbURL,
-            platform: .instagram,
+            platform: platform,
             formats: formats
         )
+    }
+
+    private func extractEscapedKeyURLs(from text: String, key: String) -> [URL] {
+        let escapedKey = NSRegularExpression.escapedPattern(for: key)
+        let pattern = "\"\(escapedKey)\"\\s*:\\s*\"(https?:[^\"]+)\""
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let ns = text as NSString
+        var results: [URL] = []
+        for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
+            let raw = unescapeJSONURL(ns.substring(with: m.range(at: 1)))
+            if let u = URL(string: raw), !results.contains(u) {
+                results.append(u)
+            }
+        }
+        return results
+    }
+
+    private func extractJSONVideoURLs(from text: String) -> [URL] {
+        var results: [URL] = []
+        for key in ["video_url", "browser_native_hd_url", "playable_url_quality_hd", "playable_url"] {
+            for u in extractEscapedKeyURLs(from: text, key: key) where !results.contains(u) {
+                results.append(u)
+            }
+        }
+        // Also scan video_versions[0].url entries
+        let pattern = #""video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"(https?:[^"]+)""#
+        if let regex = try? NSRegularExpression(pattern: pattern) {
+            let ns = text as NSString
+            for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges > 1 {
+                let raw = unescapeJSONURL(ns.substring(with: m.range(at: 1)))
+                if let u = URL(string: raw), !results.contains(u) {
+                    results.append(u)
+                }
+            }
+        }
+        return results
+    }
+
+    private func extractJSONImageURL(from text: String) -> URL? {
+        for key in ["display_url", "thumbnail_src"] {
+            if let first = extractEscapedKeyURLs(from: text, key: key).first {
+                return first
+            }
+        }
+        return nil
+    }
+
+    private func buildVideoFormats(from urls: [URL], prefix: String, headers: [String: String]) -> [MediaFormatOption] {
+        urls.enumerated().map { idx, u in
+            MediaFormatOption(
+                id: "\(prefix)_v_\(idx)",
+                label: idx == 0 ? "MP4 • Best Quality" : "MP4 • Stream \(idx + 1)",
+                resolutionHeight: idx == 0 ? 1080 : 720,
+                kind: .video,
+                fileExtension: "mp4",
+                estimatedBytes: nil,
+                streamURL: u,
+                audioStreamURL: nil,
+                isHLS: u.pathExtension.lowercased() == "m3u8",
+                httpHeaders: headers
+            )
+        }
+    }
+
+    private func unescapeJSONURL(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\/", with: "/")
+            .replacingOccurrences(of: "\\u0026", with: "&")
+            .replacingOccurrences(of: "\\u0025", with: "%")
+            .replacingOccurrences(of: "\\u003d", with: "=")
+            .replacingOccurrences(of: "\\u003D", with: "=")
+            .replacingOccurrences(of: "\\u003c", with: "<")
+            .replacingOccurrences(of: "\\u003e", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 
     // MARK: - Direct Media & Generic HTML5

@@ -211,10 +211,12 @@ struct HomeView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
+                        .environment(\.layoutDirection, .leftToRight)
                         .font(.subheadline)
                         .foregroundColor(AppTheme.textPrimary)
                         .submitLabel(.go)
                         .onSubmit {
+                            dismissKeyboard()
                             analyzeCurrentURL(quickDownload: false)
                         }
 
@@ -508,9 +510,9 @@ struct HomeView: View {
     private func supportedPlatformsSection(t: L10n) -> some View {
         let items: [(String, String, String)] = [
             (t.platformYouTube, t.quickYouTubeSub, "play.rectangle.fill"),
+            (t.platformFacebook, t.quickFacebookSub, "play.tv.fill"),
             (t.platformTikTok, t.quickTikTokSub, "music.note"),
-            (t.platformInstagram, t.quickInstagramSub, "camera.fill"),
-            (t.platformDirect, t.quickDirectSub, "arrow.down.doc.fill")
+            (t.platformInstagram, t.quickInstagramSub, "camera.fill")
         ]
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -551,7 +553,12 @@ struct HomeView: View {
         }
     }
 
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    }
+
     private func analyzeCurrentURL(quickDownload: Bool) {
+        dismissKeyboard()
         let trimmed = urlInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let t = manager.l10n
         guard !trimmed.isEmpty else {

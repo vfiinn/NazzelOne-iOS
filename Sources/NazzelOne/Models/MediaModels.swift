@@ -4,6 +4,7 @@ enum MediaPlatform: String, Codable, CaseIterable {
     case youtube
     case tiktok
     case instagram
+    case facebook
     case direct
     case other
 
@@ -12,6 +13,7 @@ enum MediaPlatform: String, Codable, CaseIterable {
         case .youtube: return "YouTube"
         case .tiktok: return "TikTok"
         case .instagram: return "Instagram"
+        case .facebook: return "Facebook"
         case .direct: return "Direct"
         case .other: return "Web"
         }
@@ -22,6 +24,7 @@ enum MediaPlatform: String, Codable, CaseIterable {
         case .youtube: return "play.rectangle.fill"
         case .tiktok: return "music.note"
         case .instagram: return "camera.fill"
+        case .facebook: return "play.tv.fill"
         case .direct: return "arrow.down.doc.fill"
         case .other: return "globe"
         }
@@ -37,6 +40,9 @@ enum MediaPlatform: String, Codable, CaseIterable {
         }
         if lower.contains("instagram.com") || lower.contains("instagr.am") {
             return .instagram
+        }
+        if lower.contains("facebook.com") || lower.contains("fb.watch") || lower.contains("fb.com") {
+            return .facebook
         }
         let mediaExts = [".mp4", ".mov", ".m4v", ".m4a", ".mp3", ".wav", ".aac", ".m3u8"]
         if let url = URL(string: urlString) {

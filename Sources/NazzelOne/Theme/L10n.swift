@@ -45,10 +45,12 @@ struct L10n {
     var platformYouTube: String { isArabic ? "يوتيوب" : "YouTube" }
     var platformTikTok: String { isArabic ? "تيك توك" : "TikTok" }
     var platformInstagram: String { isArabic ? "إنستغرام" : "Instagram" }
+    var platformFacebook: String { isArabic ? "فيسبوك" : "Facebook" }
     var platformDirect: String { isArabic ? "روابط مباشرة" : "Direct Links" }
     var quickYouTubeSub: String { isArabic ? "فيديو وصوت مباشر" : "Videos & audio" }
-    var quickTikTokSub: String { isArabic ? "بدون علامة مائية" : "Available videos" }
+    var quickTikTokSub: String { isArabic ? "فيديوهات وصوت" : "Videos & audio" }
     var quickInstagramSub: String { isArabic ? "ريلز ومنشورات عامة" : "Public reels & posts" }
+    var quickFacebookSub: String { isArabic ? "ريلز وفيديوهات HD" : "Reels & HD videos" }
     var quickDirectSub: String { isArabic ? "MP4 / M4A / HLS" : "MP4 / M4A / HLS" }
 
     // Duplicate
